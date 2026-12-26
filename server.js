@@ -16,7 +16,18 @@ const now = () => DateTime.now().setZone(zone),
   id = () => randomBytes(24).toString('hex')
 const cloud = !!env.VERCEL
 const requestStore = new AsyncLocalStorage()
-const pool = cloud && env.POSTGRES_URL ? new pg.Pool({ connectionString: env.POSTGRES_URL, max: 1 }) : null
+let pool = null
+if (cloud && env.POSTGRES_URL) {
+  const connection = new URL(env.POSTGRES_URL)
+  connection.searchParams.delete('sslmode')
+  connection.searchParams.delete('sslrootcert')
+  const ca = readFileSync(new URL('./supabase-ca.crt', import.meta.url), 'utf8')
+  pool = new pg.Pool({
+    connectionString: connection.toString(),
+    ssl: { ca, rejectUnauthorized: true },
+    max: 1,
+  })
+}
 if (cloud && !pool) throw Error('POSTGRES_URL is required')
 if (!cloud) mkdirSync(dir + '/uploads', { recursive: true })
 const keyfile = dir + '/admin.txt'
