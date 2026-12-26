@@ -4,6 +4,8 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, existsSync, readFileSync, writeFileSync, createReadStream } from 'node:fs'
 import { extname, resolve, sep } from 'node:path'
 import { DateTime } from 'luxon'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import pg from 'pg'
 import { initial, translate, describe, address, langs } from './src/data.js'
 import { busy, notify, integrations, checkout, verified, updateGoogle } from './sync.js'
 
@@ -12,23 +14,67 @@ const env = process.env,
   zone = 'Europe/Paris'
 const now = () => DateTime.now().setZone(zone),
   id = () => randomBytes(24).toString('hex')
-mkdirSync(dir + '/uploads', { recursive: true })
+const cloud = !!env.VERCEL
+const requestStore = new AsyncLocalStorage()
+const pool = cloud && env.POSTGRES_URL ? new pg.Pool({ connectionString: env.POSTGRES_URL, max: 1 }) : null
+if (cloud && !pool) throw Error('POSTGRES_URL is required')
+if (!cloud) mkdirSync(dir + '/uploads', { recursive: true })
 const keyfile = dir + '/admin.txt'
-if (!env.ADMIN_PASSWORD && !existsSync(keyfile)) writeFileSync(keyfile, id().slice(0, 22), { mode: 0o600 })
-const adminPassword = env.ADMIN_PASSWORD || readFileSync(keyfile, 'utf8').trim()
-if (adminPassword.length < 8) throw Error('ADMIN_PASSWORD must have at least 8 characters')
-const db = new DatabaseSync(dir + '/maison.db')
-db.exec(
+if (!cloud && !env.ADMIN_PASSWORD && !existsSync(keyfile))
+  writeFileSync(keyfile, id().slice(0, 22), { mode: 0o600 })
+const adminPassword = env.ADMIN_PASSWORD || (cloud ? '' : readFileSync(keyfile, 'utf8').trim())
+if (adminPassword && adminPassword.length < 8) throw Error('ADMIN_PASSWORD must have at least 8 characters')
+const db = cloud ? null : new DatabaseSync(dir + '/maison.db')
+db?.exec(
   'PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS store (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
 )
-const read = db.prepare('SELECT value FROM store WHERE key=?'),
-  write = db.prepare('INSERT OR REPLACE INTO store VALUES(?,?)')
+const read = db?.prepare('SELECT value FROM store WHERE key=?'),
+  write = db?.prepare('INSERT OR REPLACE INTO store VALUES(?,?)')
 function get(k, d) {
+  if (cloud) return requestStore.getStore().values.get(k) ?? d
   const row = read.get(k)
   return row ? JSON.parse(row.value) : d
 }
 function put(k, v) {
+  if (cloud) {
+    requestStore.getStore().values.set(k, v)
+    requestStore.getStore().dirty.add(k)
+    return
+  }
   write.run(k, JSON.stringify(v))
+}
+async function transaction(fn) {
+  if (!cloud) return fn()
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('SELECT id FROM maison_private.mutex WHERE id=1 FOR UPDATE')
+    const data = await client.query('SELECT key,value FROM maison_private.store')
+    const store = {
+      values: new Map(data.rows.map((row) => [row.key, row.value])),
+      dirty: new Set(),
+      after: [],
+    }
+    const result = await requestStore.run(store, fn)
+    for (const key of store.dirty) {
+      if (store.values.get(key) === null) {
+        await client.query('DELETE FROM maison_private.store WHERE key=$1', [key])
+        continue
+      }
+      await client.query(
+        'INSERT INTO maison_private.store (key,value) VALUES ($1,$2::jsonb) ON CONFLICT (key) DO UPDATE SET value=excluded.value',
+        [key, JSON.stringify(store.values.get(key))],
+      )
+    }
+    await client.query('COMMIT')
+    for (const callback of store.after) await callback()
+    return result
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
 }
 const config = () => ({ ...initial, ...get('config', {}) }),
   records = () => get('bookings', [])
@@ -154,6 +200,17 @@ const safe = (b) => {
 }
 function trigger(b, type) {
   if (b.demo) return
+  if (cloud) {
+    requestStore.getStore().after.push(async () => {
+      try {
+        if (type !== 'reminder') await updateGoogle(b, type)
+        await notify(b, type)
+      } catch {
+        console.error('Notification failed', b.id)
+      }
+    })
+    return
+  }
   if (type !== 'reminder') updateGoogle(b, type).catch(() => console.error('Google sync failed', b.id))
   notify(b, type)
     .then((ok) => {
@@ -180,7 +237,7 @@ async function api(action, p, req, res) {
         v +
         '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' +
         (v ? 604800 : 0) +
-        (env.PUBLIC_URL?.startsWith('https') ? '; Secure' : ''),
+        (cloud || env.PUBLIC_URL?.startsWith('https') ? '; Secure' : ''),
     )
   if (action === 'register' || action === 'login' || action === 'admin') {
     check(pass.length <= 256)
@@ -200,7 +257,8 @@ async function api(action, p, req, res) {
       put('account:' + email, account)
     } else if (action === 'admin')
       check(
-        pass.length > 0 &&
+        adminPassword.length >= 8 &&
+          pass.length > 0 &&
           timingSafeEqual(
             Buffer.from(hash(pass, 'admin'), 'hex'),
             Buffer.from(hash(adminPassword, 'admin'), 'hex'),
@@ -257,8 +315,9 @@ async function api(action, p, req, res) {
     check(admin, 'auth')
     const match = p.image?.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/)
     check(match)
-    const path = '/uploads/' + id() + '.' + match[1]
-    writeFileSync(dir + path, Buffer.from(match[2], 'base64'))
+    const path = (cloud ? '/api/image/' : '/uploads/') + id() + '.' + match[1]
+    if (cloud) put('image:' + path, { type: 'image/' + match[1], data: match[2] })
+    else writeFileSync(dir + path, Buffer.from(match[2], 'base64'))
     return { path }
   }
   if (action === 'settings') {
@@ -492,7 +551,7 @@ async function api(action, p, req, res) {
   return safe(b)
 }
 // Reconcile Stripe payments even if the client closes the checkout tab.
-if (integrations.stripe)
+if (!cloud && integrations.stripe)
   setInterval(async () => {
     for (const b of records().filter((r) => r.status === 'pending' && r.stripe && live(r))) {
       try {
@@ -523,6 +582,13 @@ const app = http.createServer(async (req, res) => {
       "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'",
     )
     const path = new URL(req.url, 'http://localhost').pathname
+    if (cloud && path.startsWith('/api/image/')) {
+      const image = await transaction(() => get('image:' + path, null))
+      check(req.method === 'GET' && image && /^image\/(jpeg|png|webp)$/.test(image.type))
+      res.setHeader('Content-Type', image.type)
+      res.end(Buffer.from(image.data, 'base64'))
+      return
+    }
     if (path.startsWith('/api/')) {
       res.setHeader('Content-Type', 'application/json')
       res.setHeader('Cache-Control', 'no-store')
@@ -547,7 +613,30 @@ const app = http.createServer(async (req, res) => {
         raw += chunk
         check(raw.length < (action === 'upload' ? 7000000 : 250000))
       }
-      res.end(JSON.stringify(await api(action, JSON.parse(raw), req, res)))
+      const payload = req.body && typeof req.body === 'object' ? req.body : JSON.parse(raw)
+      res.end(
+        JSON.stringify(
+          await transaction(() => {
+            if (cloud && login) {
+              const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+                .split(',')[0]
+                .trim()
+              const bucket = Math.floor(Date.now() / 60000)
+              const rateKey = 'rate:' + ip + ':' + bucket
+              const attempts = get(rateKey, 0) + 1
+              put(rateKey, attempts)
+              if (bucket % 5 === 0) {
+                for (const key of requestStore.getStore().values.keys()) {
+                  if (key.startsWith('rate:') && Number(key.slice(key.lastIndexOf(':') + 1)) < bucket - 1)
+                    put(key, null)
+                }
+              }
+              check(attempts <= 15, 'limit')
+            }
+            return api(action, payload, req, res)
+          }),
+        ),
+      )
       return
     }
     const base = path.startsWith('/uploads/') ? dir + '/uploads' : resolve('dist')
@@ -563,13 +652,16 @@ const app = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: e.publicCode || 'invalid' }))
   }
 })
-app.listen(Number(env.PORT || 4173), env.HOST || '127.0.0.1', () =>
-  console.log('Maison · http://localhost:' + app.address().port),
-)
-setInterval(() => {
-  for (const b of records()) {
-    if (b.demo || b.status !== 'reserved' || b.reminded) continue
-    const hours = date(b.date + 'T' + b.time).diff(now(), 'hours').hours
-    if (hours > 0 && hours <= 24) trigger(b, 'reminder')
-  }
-}, 300000).unref()
+if (!cloud)
+  app.listen(Number(env.PORT || 4173), env.HOST || '127.0.0.1', () =>
+    console.log('Maison · http://localhost:' + app.address().port),
+  )
+if (!cloud)
+  setInterval(() => {
+    for (const b of records()) {
+      if (b.demo || b.status !== 'reserved' || b.reminded) continue
+      const hours = date(b.date + 'T' + b.time).diff(now(), 'hours').hours
+      if (hours > 0 && hours <= 24) trigger(b, 'reminder')
+    }
+  }, 300000).unref()
+export default app

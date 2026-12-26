@@ -6,7 +6,8 @@ const e = process.env,
 export const integrations = {
   google: !!(e.GOOGLE_CLIENT_ID && e.GOOGLE_CLIENT_SECRET && e.GOOGLE_REFRESH_TOKEN),
   mail: !!(e.SMTP_HOST && e.MAIL_FROM && e.PUBLIC_URL),
-  stripe: !!(e.STRIPE_SECRET_KEY && e.PUBLIC_URL),
+  // Cloud checkout needs a verified webhook and reliable reconciliation before activation.
+  stripe: !e.VERCEL && !!(e.STRIPE_SECRET_KEY && e.PUBLIC_URL),
 }
 async function calendar() {
   const { google } = await import('googleapis')
