@@ -625,29 +625,26 @@ const app = http.createServer(async (req, res) => {
         check(raw.length < (action === 'upload' ? 7000000 : 250000))
       }
       const payload = req.body && typeof req.body === 'object' ? req.body : JSON.parse(raw)
-      res.end(
-        JSON.stringify(
-          await transaction(() => {
-            if (cloud && login) {
-              const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
-                .split(',')[0]
-                .trim()
-              const bucket = Math.floor(Date.now() / 60000)
-              const rateKey = 'rate:' + ip + ':' + bucket
-              const attempts = get(rateKey, 0) + 1
-              put(rateKey, attempts)
-              if (bucket % 5 === 0) {
-                for (const key of requestStore.getStore().values.keys()) {
-                  if (key.startsWith('rate:') && Number(key.slice(key.lastIndexOf(':') + 1)) < bucket - 1)
-                    put(key, null)
-                }
-              }
-              check(attempts <= 15, 'limit')
+      if (cloud && login) {
+        const allowed = await transaction(() => {
+          const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+            .split(',')[0]
+            .trim()
+          const bucket = Math.floor(Date.now() / 60000)
+          const rateKey = 'rate:' + ip + ':' + bucket
+          const attempts = get(rateKey, 0) + 1
+          put(rateKey, attempts)
+          if (bucket % 5 === 0) {
+            for (const key of requestStore.getStore().values.keys()) {
+              if (key.startsWith('rate:') && Number(key.slice(key.lastIndexOf(':') + 1)) < bucket - 1)
+                put(key, null)
             }
-            return api(action, payload, req, res)
-          }),
-        ),
-      )
+          }
+          return attempts <= 15
+        })
+        check(allowed, 'limit')
+      }
+      res.end(JSON.stringify(await transaction(() => api(action, payload, req, res))))
       return
     }
     const base = path.startsWith('/uploads/') ? dir + '/uploads' : resolve('dist')

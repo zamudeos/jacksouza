@@ -31,3 +31,9 @@ Projeto testado com Node 26.13. Uma instalação limpa usa `npm ci`, `npm run bu
 O servidor deve rodar em um único processo Node. Não publique a pasta do projeto como arquivos estáticos. O servidor entrega somente a pasta dist e as fotos públicas cadastradas. Mantenha private fora da raiz pública e faça backups consistentes do SQLite e dos uploads. Para produção, use um proxy HTTPS preservando o Host e defina PUBLIC_URL, uma senha forte e DATA_DIR em disco persistente. O arquivo .env.example lista as variáveis opcionais. Não inclua senhas ou arquivos de clientes no repositório.
 
 O código da interface está em src. A agenda, a autenticação e os dados ficam em server.js. As conexões externas estão em sync.js. A pasta images guarda os materiais originais e public/images contém as versões servidas. O arquivo CAPA.md documenta a criação da imagem editorial.
+
+## Vercel e Supabase
+
+A integração utiliza POSTGRES_URL, configurada pela integração da Vercel, e valida o certificado público supabase-ca.crt. A tabela em maison_private não é exposta pela API pública do Supabase. Cada alteração passa por uma transação que impede reservas simultâneas para o mesmo horário. Em produção o acesso administrativo fica desabilitado até definir ADMIN_PASSWORD como variável sigilosa na Vercel, com pelo menos oito caracteres, e publicar novamente. Não reutilize nem envie a senha pelo chat.
+
+A prévia e a produção compartilham este banco. Deixe o modo de demonstração ativado até validar os serviços, preços, horários e acesso ao painel. Uma reserva de teste foi criada e cancelada no modo de demonstração. Os lembretes agendados por processo não funcionam na Vercel e necessitam de um agendador externo. Cobranças antecipadas por Stripe ficam desabilitadas na Vercel até implementar e testar notificações de pagamento confiáveis. As integrações externas e backups precisam ser configurados antes de operar com clientes reais.
